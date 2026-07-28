@@ -1,0 +1,283 @@
+// gh-attach uploads images to a GitHub "assets" repository and prints a
+// markdown snippet you can paste into any GitHub comment. It can also post
+// the comment directly on an issue or pull request.
+//
+// GitHub's API has no endpoint for the drag-and-drop attachments the web UI
+// creates (user-images/user-attachments URLs require a browser session), so
+// the reliable scriptable path is committing the image to a repo and linking
+// its raw URL. That is exactly what this tool automates.
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var apiRoot = "https://api.github.com" // var so tests can point it at a stub server
+
+type config struct {
+	assetsRepo string // owner/name of the repo that stores the images
+	branch     string
+	dir        string
+	comment    string // owner/repo#123 — post a comment there
+	message    string // comment body text (images appended below)
+	capture    bool   // take an interactive screenshot (macOS) and upload it
+	urlOnly    bool   // print bare URLs instead of markdown
+}
+
+func main() {
+	cfg := config{}
+	flag.StringVar(&cfg.assetsRepo, "repo", os.Getenv("GH_ATTACH_REPO"), "assets repo as owner/name (env GH_ATTACH_REPO)")
+	flag.StringVar(&cfg.branch, "branch", envOr("GH_ATTACH_BRANCH", "main"), "branch of the assets repo (env GH_ATTACH_BRANCH)")
+	flag.StringVar(&cfg.dir, "dir", envOr("GH_ATTACH_DIR", "assets"), "directory prefix inside the assets repo (env GH_ATTACH_DIR)")
+	flag.StringVar(&cfg.comment, "comment", "", "post a comment with the images to an issue/PR, e.g. owner/repo#123")
+	flag.StringVar(&cfg.message, "m", "", "comment body text (used with -comment)")
+	flag.BoolVar(&cfg.capture, "capture", false, "capture an interactive screenshot (macOS) and upload it")
+	flag.BoolVar(&cfg.urlOnly, "url", false, "print bare URLs instead of markdown image tags")
+	flag.Usage = usage
+	flag.Parse()
+
+	files := flag.Args()
+	if cfg.capture {
+		path, err := captureScreenshot()
+		if err != nil {
+			fatal("screenshot capture failed: %v", err)
+		}
+		defer os.Remove(path)
+		files = append(files, path)
+	}
+	if len(files) == 0 {
+		usage()
+		os.Exit(2)
+	}
+	if cfg.assetsRepo == "" {
+		fatal("no assets repo configured: pass -repo owner/name or set GH_ATTACH_REPO")
+	}
+	if !strings.Contains(cfg.assetsRepo, "/") {
+		fatal("invalid -repo %q: expected owner/name", cfg.assetsRepo)
+	}
+
+	token, err := githubToken()
+	if err != nil {
+		fatal("%v", err)
+	}
+	client := &ghClient{token: token, http: &http.Client{Timeout: 60 * time.Second}}
+
+	var lines []string
+	for _, file := range files {
+		url, err := upload(client, cfg, file)
+		if err != nil {
+			fatal("upload of %s failed: %v", file, err)
+		}
+		if cfg.urlOnly {
+			lines = append(lines, url)
+		} else {
+			lines = append(lines, fmt.Sprintf("![%s](%s)", filepath.Base(file), url))
+		}
+	}
+
+	if cfg.comment != "" {
+		body := strings.TrimSpace(cfg.message + "\n\n" + strings.Join(lines, "\n"))
+		commentURL, err := postComment(client, cfg.comment, body)
+		if err != nil {
+			fatal("posting comment failed: %v", err)
+		}
+		fmt.Println(commentURL)
+		return
+	}
+	fmt.Println(strings.Join(lines, "\n"))
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `gh-attach — attach images to GitHub comments from the CLI
+
+Usage:
+  gh-attach [flags] <image>...
+  gh-attach -capture [flags]
+
+Examples:
+  gh-attach shot.png                          # upload, print markdown to paste
+  gh-attach -url shot.png                     # print the bare URL
+  gh-attach -capture                          # screenshot (macOS), upload, print markdown
+  gh-attach -comment owner/repo#123 -m "before/after" shot.png
+  gh-attach shot.png | gh pr comment 123 --body-file -
+
+Setup:
+  Create a repo to hold the images (public renders for everyone) and set:
+    export GH_ATTACH_REPO=youruser/assets
+  Auth comes from GH_TOKEN, GITHUB_TOKEN, or "gh auth token".
+
+Flags:
+`)
+	flag.PrintDefaults()
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func fatal(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "gh-attach: "+format+"\n", args...)
+	os.Exit(1)
+}
+
+// githubToken resolves a token from the environment or the gh CLI.
+func githubToken() (string, error) {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+		if v := os.Getenv(key); v != "" {
+			return v, nil
+		}
+	}
+	out, err := exec.Command("gh", "auth", "token").Output()
+	if err == nil {
+		if token := strings.TrimSpace(string(out)); token != "" {
+			return token, nil
+		}
+	}
+	return "", fmt.Errorf("no GitHub token: set GH_TOKEN/GITHUB_TOKEN or log in with 'gh auth login'")
+}
+
+type ghClient struct {
+	token string
+	http  *http.Client
+}
+
+func (c *ghClient) do(method, url string, body any) ([]byte, int, error) {
+	var reader io.Reader
+	if body != nil {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return nil, 0, err
+		}
+		reader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return data, resp.StatusCode, err
+}
+
+var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// upload commits the file to the assets repo and returns its raw URL.
+func upload(c *ghClient, cfg config, file string) (string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("file is empty")
+	}
+	if len(data) > 25*1024*1024 {
+		return "", fmt.Errorf("file is %dMB; the contents API caps out at 25MB", len(data)/1024/1024)
+	}
+
+	name := unsafeChars.ReplaceAllString(filepath.Base(file), "-")
+	now := time.Now().UTC()
+	path := fmt.Sprintf("%s/%s/%d-%s", strings.Trim(cfg.dir, "/"), now.Format("2006/01"), now.UnixMilli(), name)
+
+	url := fmt.Sprintf("%s/repos/%s/contents/%s", apiRoot, cfg.assetsRepo, path)
+	payload := map[string]string{
+		"message": "gh-attach: " + name,
+		"content": base64.StdEncoding.EncodeToString(data),
+		"branch":  cfg.branch,
+	}
+	body, status, err := c.do(http.MethodPut, url, payload)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusCreated && status != http.StatusOK {
+		return "", apiError(status, body)
+	}
+	return fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s", cfg.assetsRepo, cfg.branch, path), nil
+}
+
+var commentTarget = regexp.MustCompile(`^([^/\s]+/[^#\s]+)#(\d+)$`)
+
+// postComment posts body as a comment on "owner/repo#123" (issue or PR) and
+// returns the comment's html_url.
+func postComment(c *ghClient, target, body string) (string, error) {
+	m := commentTarget.FindStringSubmatch(target)
+	if m == nil {
+		return "", fmt.Errorf("invalid -comment target %q: expected owner/repo#123", target)
+	}
+	url := fmt.Sprintf("%s/repos/%s/issues/%s/comments", apiRoot, m[1], m[2])
+	data, status, err := c.do(http.MethodPost, url, map[string]string{"body": body})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusCreated {
+		return "", apiError(status, data)
+	}
+	var resp struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", err
+	}
+	return resp.HTMLURL, nil
+}
+
+func apiError(status int, body []byte) error {
+	var ghErr struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &ghErr)
+	if ghErr.Message != "" {
+		return fmt.Errorf("GitHub API returned %d: %s", status, ghErr.Message)
+	}
+	return fmt.Errorf("GitHub API returned %d", status)
+}
+
+// captureScreenshot runs the macOS interactive screenshot tool and returns
+// the path of the captured PNG.
+func captureScreenshot() (string, error) {
+	bin, err := exec.LookPath("screencapture")
+	if err != nil {
+		return "", fmt.Errorf("screencapture not found (interactive capture is macOS-only); pass an image file instead")
+	}
+	tmp, err := os.CreateTemp("", "gh-attach-*.png")
+	if err != nil {
+		return "", err
+	}
+	tmp.Close()
+	cmd := exec.Command(bin, "-i", tmp.Name())
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	info, err := os.Stat(tmp.Name())
+	if err != nil || info.Size() == 0 {
+		os.Remove(tmp.Name())
+		return "", fmt.Errorf("capture cancelled")
+	}
+	return tmp.Name(), nil
+}
