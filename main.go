@@ -334,9 +334,17 @@ func captureScreenshot() (string, error) {
 	}
 	tmp.Close()
 	cmd := exec.Command(bin, "-i", tmp.Name())
-	cmd.Stderr = os.Stderr
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		os.Remove(tmp.Name())
+		msg := strings.TrimSpace(stderr.String())
+		if strings.Contains(msg, "could not create image") {
+			return "", fmt.Errorf("macOS denied the screen capture — give your terminal app Screen Recording permission (System Settings → Privacy & Security → Screen & System Audio Recording), then restart the terminal")
+		}
+		if msg != "" {
+			return "", fmt.Errorf("%s: %w", msg, err)
+		}
 		return "", err
 	}
 	info, err := os.Stat(tmp.Name())
