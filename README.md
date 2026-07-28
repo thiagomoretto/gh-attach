@@ -73,6 +73,14 @@ gh-attach -web -headed -target owner/repo#123 shot.png
 
 Web mode needs Chrome/Chromium installed and requires you to have access to the target issue/PR (that's also what scopes who can see the attachment). If GitHub changes its comment-box markup, run with `-headed` to see what's going on.
 
+**Why doesn't it use my normal Chrome window/cookies?** It can't: Chrome locks the profile directory while running (a second process can't open it), and Chrome 136+ refuses remote debugging on the default profile precisely so tools like this can't read your everyday cookies. Hence the dedicated profile + one-time `gh-attach login` — after that, uploads run headless with no window at all. If you really want to reuse a running Chrome, start one with debugging enabled on a separate data dir and point `-cdp` (or `GH_ATTACH_CDP`) at it:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir="$HOME/.gh-attach-chrome" &
+gh-attach -web -cdp http://localhost:9222 -target owner/repo#123 shot.png
+```
+
 ## Flags
 
 | Flag | Env | Default | Description |
@@ -87,6 +95,7 @@ Web mode needs Chrome/Chromium installed and requires you to have access to the 
 | `-web` | — | off | Upload via browser as a real GitHub attachment (private repos) |
 | `-target` | — | — | Issue/PR whose comment box to use in `-web` mode (defaults to `-comment`) |
 | `-headed` | — | off | Show the browser window in `-web` mode |
+| `-cdp` | `GH_ATTACH_CDP` | — | Attach to a running Chrome (`http://localhost:9222`) instead of launching one |
 
 Files are stored as `<dir>/<YYYY>/<MM>/<unix-millis>-<name>` so nothing ever collides and the repo stays browsable by month.
 

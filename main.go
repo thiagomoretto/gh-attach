@@ -37,6 +37,7 @@ type config struct {
 	web        bool   // upload through the browser (user-attachments, works for private repos)
 	target     string // page whose comment box to use in web mode (owner/repo#123 or URL)
 	headed     bool   // show the browser window in web mode (debugging)
+	cdp        string // attach to a running Chrome over CDP instead of launching one
 }
 
 func main() {
@@ -58,6 +59,7 @@ func main() {
 	flag.BoolVar(&cfg.web, "web", false, "upload via the browser as a real GitHub attachment (renders in private repos)")
 	flag.StringVar(&cfg.target, "target", "", "issue/PR whose comment box to use in -web mode, e.g. owner/repo#123 (defaults to -comment)")
 	flag.BoolVar(&cfg.headed, "headed", false, "show the browser window in -web mode (debugging)")
+	flag.StringVar(&cfg.cdp, "cdp", os.Getenv("GH_ATTACH_CDP"), "attach to a running Chrome, e.g. http://localhost:9222 (env GH_ATTACH_CDP)")
 	flag.Usage = usage
 	flag.Parse()
 

@@ -34,7 +34,18 @@ func profileDir() (string, error) {
 	return dir, os.MkdirAll(dir, 0o700)
 }
 
-func browserCtx(headless bool) (context.Context, context.CancelFunc, error) {
+// browserCtx returns a chromedp context. With cdp set (e.g.
+// http://localhost:9222) it attaches to an already-running Chrome as a new
+// tab instead of launching one — note that Chrome 136+ only allows remote
+// debugging when started with a non-default --user-data-dir, so this cannot
+// reach your everyday profile's cookies either; that restriction is Chrome's,
+// not ours.
+func browserCtx(headless bool, cdp string) (context.Context, context.CancelFunc, error) {
+	if cdp != "" {
+		allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), cdp)
+		ctx, cancelCtx := chromedp.NewContext(allocCtx)
+		return ctx, func() { cancelCtx(); cancelAlloc() }, nil
+	}
 	dir, err := profileDir()
 	if err != nil {
 		return nil, nil, err
@@ -59,7 +70,10 @@ func browserCtx(headless bool) (context.Context, context.CancelFunc, error) {
 // runLogin opens a visible browser window on the GitHub login page and waits
 // until a signed-in page is observed, persisting the session in the profile.
 func runLogin() error {
-	ctx, cancel, err := browserCtx(false)
+	if cdp := os.Getenv("GH_ATTACH_CDP"); cdp != "" {
+		return fmt.Errorf("GH_ATTACH_CDP is set — you're attaching to your own Chrome, sign in there instead")
+	}
+	ctx, cancel, err := browserCtx(false, "")
 	if err != nil {
 		return err
 	}
@@ -154,7 +168,7 @@ func webUpload(cfg config, files []string, target string) ([]string, error) {
 		}
 	}
 
-	ctx, cancel, err := browserCtx(!cfg.headed)
+	ctx, cancel, err := browserCtx(!cfg.headed, cfg.cdp)
 	if err != nil {
 		return nil, err
 	}
