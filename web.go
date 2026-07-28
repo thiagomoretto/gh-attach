@@ -82,20 +82,52 @@ func runLogin() error {
 	defer cancelTimeout()
 
 	fmt.Fprintln(os.Stderr, "A browser window opened — sign in to GitHub there. Waiting (5 min max)...")
-	var login string
-	err = chromedp.Run(ctx,
-		chromedp.Navigate("https://github.com/login"),
-		chromedp.Poll(
-			`document.querySelector('meta[name="user-login"]')?.getAttribute('content') || false`,
-			&login,
-			chromedp.WithPollingInterval(2*time.Second),
-		),
-	)
+	if err := chromedp.Run(ctx, chromedp.Navigate("https://github.com/login")); err != nil {
+		return fmt.Errorf("could not open the login page: %w", err)
+	}
+	login, err := pollString(ctx, loginJS, 2*time.Second)
 	if err != nil {
-		return fmt.Errorf("no login detected: %w", err)
+		return fmt.Errorf("no login detected within 5 minutes: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Signed in as %s. Session saved; uploads run headless from now on.\n", login)
 	return nil
+}
+
+const loginJS = `document.querySelector('meta[name="user-login"]')?.getAttribute('content') || ''`
+
+// pollString evaluates js every interval until it yields a non-empty string.
+// Unlike chromedp.Poll, it survives page navigations: Poll binds a function
+// to the page's JS context and dies with "Inspected target navigated or
+// closed (-32000)" on any redirect — which GitHub's login flow does several
+// times. Transient evaluation errors are therefore ignored; the context's
+// deadline is the timeout.
+func pollString(ctx context.Context, js string, interval time.Duration) (string, error) {
+	for {
+		var out string
+		if err := chromedp.Run(ctx, chromedp.Evaluate(js, &out)); err == nil && out != "" {
+			return out, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// pollBool is pollString for predicates: loops until js evaluates to true.
+func pollBool(ctx context.Context, js string, interval time.Duration) error {
+	for {
+		var out bool
+		if err := chromedp.Run(ctx, chromedp.Evaluate(js, &out)); err == nil && out {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }
 
 // targetPattern also used by web mode: owner/repo#123.
@@ -176,19 +208,20 @@ func webUpload(cfg config, files []string, target string) ([]string, error) {
 	ctx, cancelTimeout := context.WithTimeout(ctx, time.Duration(60+60*len(files))*time.Second)
 	defer cancelTimeout()
 
-	var login string
-	if err := chromedp.Run(ctx,
-		chromedp.Navigate(pageURL),
-		chromedp.Evaluate(`document.querySelector('meta[name="user-login"]')?.getAttribute('content') || ''`, &login),
-	); err != nil {
+	if err := chromedp.Run(ctx, chromedp.Navigate(pageURL)); err != nil {
 		return nil, fmt.Errorf("opening %s: %w", pageURL, err)
 	}
-	if login == "" {
+	loginCtx, cancelLogin := context.WithTimeout(ctx, 15*time.Second)
+	login, err := pollString(loginCtx, loginJS, 500*time.Millisecond)
+	cancelLogin()
+	if err != nil || login == "" {
 		return nil, fmt.Errorf("browser session is not signed in to GitHub — run 'gh-attach login' first")
 	}
 
-	var found bool
-	if err := chromedp.Run(ctx, chromedp.Poll(pickFileInputJS, &found, chromedp.WithPollingInterval(500*time.Millisecond), chromedp.WithPollingTimeout(20*time.Second))); err != nil {
+	pickCtx, cancelPick := context.WithTimeout(ctx, 20*time.Second)
+	err = pollBool(pickCtx, pickFileInputJS, 500*time.Millisecond)
+	cancelPick()
+	if err != nil {
 		return nil, fmt.Errorf("no comment box with file upload found on %s (are you allowed to comment there?): %w", pageURL, err)
 	}
 
@@ -197,11 +230,13 @@ func webUpload(cfg config, files []string, target string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		var ready bool
-		if err := chromedp.Run(ctx,
-			chromedp.SetUploadFiles(`input[data-gh-attach="1"]`, []string{abs}),
-			chromedp.Poll(attachmentsReadyJS(i+1), &ready, chromedp.WithPollingInterval(time.Second), chromedp.WithPollingTimeout(60*time.Second)),
-		); err != nil {
+		if err := chromedp.Run(ctx, chromedp.SetUploadFiles(`input[data-gh-attach="1"]`, []string{abs})); err != nil {
+			return nil, fmt.Errorf("setting %s on the comment box file input: %w", file, err)
+		}
+		readyCtx, cancelReady := context.WithTimeout(ctx, 60*time.Second)
+		err = pollBool(readyCtx, attachmentsReadyJS(i+1), time.Second)
+		cancelReady()
+		if err != nil {
 			return nil, fmt.Errorf("upload of %s did not finish (GitHub may have rejected the file type/size): %w", file, err)
 		}
 	}
