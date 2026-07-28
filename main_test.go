@@ -155,12 +155,17 @@ func TestTargetURL(t *testing.T) {
 }
 
 func TestAttachmentMarkdownExtraction(t *testing.T) {
-	raw := "some text\n![shot](https://github.com/user-attachments/assets/abc-123)\n![old](https://user-images.githubusercontent.com/1/x.png)\n![not-attachment](https://example.com/x.png)"
+	raw := "some text\n![shot](https://github.com/user-attachments/assets/abc-123)\n![old](https://user-images.githubusercontent.com/1/x.png)\n![not-attachment](https://example.com/x.png)\n" +
+		`<img width="1" height="1" alt="gh-attach-test" src="https://github.com/user-attachments/assets/0f7f1281-9d81" />` + "\n" +
+		`<img src="https://example.com/y.png" />`
 	got := attachmentMarkdown.FindAllString(raw, -1)
-	if len(got) != 2 {
-		t.Fatalf("found %d snippets, want 2: %v", len(got), got)
+	if len(got) != 3 {
+		t.Fatalf("found %d snippets, want 3: %v", len(got), got)
 	}
 	if url := attachmentURL(got[0]); url != "https://github.com/user-attachments/assets/abc-123" {
 		t.Errorf("attachmentURL = %q", url)
+	}
+	if url := attachmentURL(got[2]); url != "https://github.com/user-attachments/assets/0f7f1281-9d81" {
+		t.Errorf("attachmentURL from img tag = %q", url)
 	}
 }

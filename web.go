@@ -15,11 +15,14 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"mime"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -31,7 +34,35 @@ func profileDir() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(base, "gh-attach", "browser")
-	return dir, os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	clearStaleSingletonLock(dir)
+	return dir, nil
+}
+
+// clearStaleSingletonLock removes Chrome's Singleton* symlinks when the
+// process that created them is gone (e.g. a previous run was killed).
+// Chrome then refuses to start with this profile, which surfaces as an
+// immediate "context canceled" from chromedp.
+func clearStaleSingletonLock(dir string) {
+	lock := filepath.Join(dir, "SingletonLock")
+	target, err := os.Readlink(lock)
+	if err != nil {
+		return // no lock
+	}
+	// Target format is "host-pid".
+	if i := strings.LastIndex(target, "-"); i >= 0 {
+		var pid int
+		if _, err := fmt.Sscanf(target[i+1:], "%d", &pid); err == nil && pid > 0 {
+			if proc, err := os.FindProcess(pid); err == nil && proc.Signal(syscall.Signal(0)) == nil {
+				return // holder is alive; leave the lock alone
+			}
+		}
+	}
+	for _, name := range []string{"SingletonLock", "SingletonCookie", "SingletonSocket"} {
+		os.Remove(filepath.Join(dir, name))
+	}
 }
 
 // browserCtx returns a chromedp context. With cdp set (e.g.
@@ -157,11 +188,12 @@ const pickFileInputJS = `(() => {
 	return true;
 })()`
 
-// attachmentsReadyJS returns true once the tagged input's textarea holds n
-// finished attachment links and no in-flight "Uploading" placeholder.
+// attachmentsReadyJS returns true once a textarea holds n finished attachment
+// links and no in-flight "Uploading" placeholder. GitHub inserts either
+// markdown ![...](...) or an <img src="..."> tag (images get the img form).
 func attachmentsReadyJS(n int) string {
 	return fmt.Sprintf(`(() => {
-		const re = /!\[[^\]]*\]\(https:\/\/[^)\s]*(user-attachments|user-images)[^)\s]*\)/g;
+		const re = /user-attachments\/assets\/|user-images\.githubusercontent/g;
 		for (const ta of document.querySelectorAll('textarea')) {
 			if (/Uploading/.test(ta.value)) return false;
 			const m = ta.value.match(re);
@@ -170,6 +202,56 @@ func attachmentsReadyJS(n int) string {
 		return false;
 	})()`, n)
 }
+
+// setFilesJS builds the File in the page from base64 and assigns it to the
+// tagged input, then fires input+change. This avoids CDP's
+// DOM.setFileInputFiles entirely: it neither fires events nor is its node
+// mapping reliable after we tag the input from JS.
+func setFilesJS(name, mime, b64 string) string {
+	return fmt.Sprintf(`(() => {
+		try {
+			const input = document.querySelector('input[data-gh-attach="1"]');
+			if (!input) return 'no-input';
+			const bytes = Uint8Array.from(atob(%q), c => c.charCodeAt(0));
+			const dt = new DataTransfer();
+			dt.items.add(new File([bytes], %q, { type: %q }));
+			if (dt.files.length !== 1) return 'file-not-added';
+			// The change handler consumes the files and clears the input
+			// synchronously, so check nothing after dispatching.
+			input.files = dt.files;
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			input.dispatchEvent(new Event('change', { bubbles: true }));
+			return 'ok';
+		} catch (e) {
+			return 'err:' + e.message;
+		}
+	})()`, b64, name, mime)
+}
+
+// diagnoseJS summarizes upload-related page state for error messages.
+const diagnoseJS = `(() => {
+	const input = document.querySelector('input[data-gh-attach="1"]');
+	const tas = [...document.querySelectorAll('textarea')].map(t => t.value.slice(0, 200)).filter(Boolean);
+	return JSON.stringify({
+		input: input ? {files: input.files.length, form: input.closest('form,file-attachment')?.className || ''} : null,
+		textareas: tas,
+	});
+})()`
+
+// debugDumpJS inventories upload-related elements (GH_ATTACH_DEBUG=1).
+const debugDumpJS = `JSON.stringify({
+	url: location.href,
+	newCommentForms: document.querySelectorAll('.js-new-comment-form').length,
+	fileAttachments: document.querySelectorAll('file-attachment').length,
+	inputs: [...document.querySelectorAll('input[type=file]')].map(i => ({
+		id: i.id, name: i.name, accept: i.accept, cls: i.className,
+		parent: (i.parentElement?.tagName || '') + '.' + (i.parentElement?.className || ''),
+		inFileAttachment: !!i.closest('file-attachment'),
+	})),
+	textareas: [...document.querySelectorAll('textarea')].map(t => ({
+		id: t.id, name: t.name, aria: t.getAttribute('aria-label'), cls: t.className.slice(0, 80),
+	})),
+})`
 
 // harvestJS pulls the attachment markdown out of the textarea and clears it,
 // leaving the page as it was found.
@@ -185,7 +267,22 @@ const harvestJS = `(() => {
 	return '';
 })()`
 
-var attachmentMarkdown = regexp.MustCompile(`!\[[^\]]*\]\(https://[^)\s]*(?:user-attachments|user-images)[^)\s]*\)`)
+// attachmentMarkdown matches both snippet forms GitHub inserts: markdown
+// ![alt](url) and an <img ... src="url" /> tag (used for images).
+var attachmentMarkdown = regexp.MustCompile(`!\[[^\]]*\]\(https://[^)\s]*(?:user-attachments|user-images)[^)\s]*\)|<img [^>]*src="https://[^"]*(?:user-attachments|user-images)[^"]*"[^>]*/?>`)
+
+// failureScreenshot saves a screenshot for debugging and returns its path.
+func failureScreenshot(ctx context.Context) string {
+	var buf []byte
+	if err := chromedp.Run(ctx, chromedp.CaptureScreenshot(&buf)); err != nil {
+		return "(screenshot failed: " + err.Error() + ")"
+	}
+	path := filepath.Join(os.TempDir(), "gh-attach-failure.png")
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		return "(screenshot write failed: " + err.Error() + ")"
+	}
+	return path
+}
 
 // webUpload uploads files through the comment box of the target issue/PR and
 // returns one markdown image snippet per file.
@@ -218,6 +315,12 @@ func webUpload(cfg config, files []string, target string) ([]string, error) {
 		return nil, fmt.Errorf("browser session is not signed in to GitHub — run 'gh-attach login' first")
 	}
 
+	if os.Getenv("GH_ATTACH_DEBUG") != "" {
+		var dump string
+		_ = chromedp.Run(ctx, chromedp.Evaluate(debugDumpJS, &dump))
+		fmt.Fprintf(os.Stderr, "DEBUG page dump: %s\n", dump)
+	}
+
 	pickCtx, cancelPick := context.WithTimeout(ctx, 20*time.Second)
 	err = pollBool(pickCtx, pickFileInputJS, 500*time.Millisecond)
 	cancelPick()
@@ -226,18 +329,30 @@ func webUpload(cfg config, files []string, target string) ([]string, error) {
 	}
 
 	for i, file := range files {
-		abs, err := filepath.Abs(file)
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
-		if err := chromedp.Run(ctx, chromedp.SetUploadFiles(`input[data-gh-attach="1"]`, []string{abs})); err != nil {
-			return nil, fmt.Errorf("setting %s on the comment box file input: %w", file, err)
+		name := filepath.Base(file)
+		mimeType := mime.TypeByExtension(filepath.Ext(file))
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		var setResult string
+		js := setFilesJS(name, mimeType, base64.StdEncoding.EncodeToString(data))
+		if err := chromedp.Run(ctx, chromedp.Evaluate(js, &setResult)); err != nil || setResult != "ok" {
+			return nil, fmt.Errorf("setting %s on the comment box file input: %v (result %q)", file, err, setResult)
 		}
 		readyCtx, cancelReady := context.WithTimeout(ctx, 60*time.Second)
 		err = pollBool(readyCtx, attachmentsReadyJS(i+1), time.Second)
 		cancelReady()
 		if err != nil {
-			return nil, fmt.Errorf("upload of %s did not finish (GitHub may have rejected the file type/size): %w", file, err)
+			var diag string
+			if diagErr := chromedp.Run(ctx, chromedp.Evaluate(diagnoseJS, &diag)); diagErr != nil {
+				diag = "diagnose failed: " + diagErr.Error()
+			}
+			shot := failureScreenshot(ctx)
+			return nil, fmt.Errorf("upload of %s did not finish (GitHub may have rejected the file type/size): %w\npage state: %s\nscreenshot: %s", file, err, diag, shot)
 		}
 	}
 

@@ -62,7 +62,8 @@ gh-attach login
 # Upload as a real GitHub attachment using the comment box of the target PR/issue
 # (nothing is submitted through the browser — it only borrows the uploader)
 gh-attach -web -target owner/repo#123 shot.png
-# → ![shot.png](https://github.com/user-attachments/assets/…)
+# → <img alt="shot" src="https://github.com/user-attachments/assets/…" />
+#   (GitHub's own snippet — images come back as an <img> tag, other files as markdown)
 
 # Screenshot → attachment → comment posted on the PR, all in one go
 gh-attach -web -capture -comment owner/repo#123 -m "before/after the fix"

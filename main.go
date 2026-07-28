@@ -145,12 +145,16 @@ func newClient() (*ghClient, error) {
 	return &ghClient{token: token, http: &http.Client{Timeout: 60 * time.Second}}, nil
 }
 
-var mdURL = regexp.MustCompile(`\((https://[^)\s]+)\)`)
+var mdURL = regexp.MustCompile(`\((https://[^)\s]+)\)|src="(https://[^"]+)"`)
 
-// attachmentURL extracts the URL from a markdown image snippet.
+// attachmentURL extracts the URL from a snippet in either form GitHub
+// inserts: markdown ![alt](url) or an <img src="url"> tag.
 func attachmentURL(md string) string {
 	if m := mdURL.FindStringSubmatch(md); m != nil {
-		return m[1]
+		if m[1] != "" {
+			return m[1]
+		}
+		return m[2]
 	}
 	return md
 }
