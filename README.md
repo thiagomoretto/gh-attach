@@ -2,9 +2,12 @@
 
 Attach images to GitHub comments from the CLI.
 
-GitHub's API has no endpoint for the drag-and-drop attachments the web UI creates (`user-attachments` URLs require a browser session). `gh-attach` gives you the scriptable equivalent: it commits the image to a GitHub repo of your choice via the contents API and prints a markdown snippet that renders in any GitHub comment — or posts the comment for you.
+GitHub's API has no endpoint for the drag-and-drop attachments the web UI creates (`user-attachments` URLs require a browser session). `gh-attach` gives you two scriptable equivalents:
 
-Single static binary, Go stdlib only, auth from `gh` or a token env var.
+1. **Assets-repo mode (default):** commits the image to a GitHub repo of your choice via the contents API and prints a markdown snippet. Simple and fast, but the assets repo must be **public** for the images to render.
+2. **Web mode (`-web`):** drives a real Chrome session (headless, via [chromedp](https://github.com/chromedp/chromedp)) against the comment box of the target issue/PR to create a genuine GitHub attachment (`user-attachments` URL). These render inline **in private repos** and inherit the repo's permissions — the right choice when your screenshots can't live in a public repo.
+
+Either way it prints markdown to paste — or posts the comment for you. Single static binary, auth from `gh` or a token env var.
 
 ## Install
 
@@ -49,6 +52,27 @@ gh-attach shot1.png shot2.png | gh pr comment 123 --body-file -
 gh-attach -url shot.png
 ```
 
+### Private repos (`-web`)
+
+```bash
+# One-time: a browser window opens, sign in to GitHub, done.
+# The session persists in a dedicated Chrome profile (~/.config/gh-attach/browser).
+gh-attach login
+
+# Upload as a real GitHub attachment using the comment box of the target PR/issue
+# (nothing is submitted through the browser — it only borrows the uploader)
+gh-attach -web -target owner/repo#123 shot.png
+# → ![shot.png](https://github.com/user-attachments/assets/…)
+
+# Screenshot → attachment → comment posted on the PR, all in one go
+gh-attach -web -capture -comment owner/repo#123 -m "before/after the fix"
+
+# Watch the browser while it works (debugging)
+gh-attach -web -headed -target owner/repo#123 shot.png
+```
+
+Web mode needs Chrome/Chromium installed and requires you to have access to the target issue/PR (that's also what scopes who can see the attachment). If GitHub changes its comment-box markup, run with `-headed` to see what's going on.
+
 ## Flags
 
 | Flag | Env | Default | Description |
@@ -60,14 +84,17 @@ gh-attach -url shot.png
 | `-m` | — | — | Comment body text (with `-comment`) |
 | `-capture` | — | off | Interactive screenshot via `screencapture` (macOS) |
 | `-url` | — | off | Print bare URLs instead of markdown |
+| `-web` | — | off | Upload via browser as a real GitHub attachment (private repos) |
+| `-target` | — | — | Issue/PR whose comment box to use in `-web` mode (defaults to `-comment`) |
+| `-headed` | — | off | Show the browser window in `-web` mode |
 
 Files are stored as `<dir>/<YYYY>/<MM>/<unix-millis>-<name>` so nothing ever collides and the repo stays browsable by month.
 
 ## Notes & limits
 
-- Max file size is 25MB (GitHub contents API limit).
-- Works for any file type GitHub can serve raw, but markdown `![]()` only renders images.
-- If you need true `user-attachments` URLs (e.g. org policy blocks extra repos), the only route is browser automation (Playwright) against the comment box — deliberately out of scope here; a public assets repo is simpler and more durable.
+- Assets-repo mode: max file size 25MB (GitHub contents API limit); repo must be public to render inline.
+- Web mode: subject to GitHub's own attachment limits (10MB images on free plans); needs Chrome and a one-time `gh-attach login`.
+- Works for any file type GitHub accepts, but markdown `![]()` only renders images.
 
 ## Development
 

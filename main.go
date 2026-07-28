@@ -34,9 +34,19 @@ type config struct {
 	message    string // comment body text (images appended below)
 	capture    bool   // take an interactive screenshot (macOS) and upload it
 	urlOnly    bool   // print bare URLs instead of markdown
+	web        bool   // upload through the browser (user-attachments, works for private repos)
+	target     string // page whose comment box to use in web mode (owner/repo#123 or URL)
+	headed     bool   // show the browser window in web mode (debugging)
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "login" {
+		if err := runLogin(); err != nil {
+			fatal("%v", err)
+		}
+		return
+	}
+
 	cfg := config{}
 	flag.StringVar(&cfg.assetsRepo, "repo", os.Getenv("GH_ATTACH_REPO"), "assets repo as owner/name (env GH_ATTACH_REPO)")
 	flag.StringVar(&cfg.branch, "branch", envOr("GH_ATTACH_BRANCH", "main"), "branch of the assets repo (env GH_ATTACH_BRANCH)")
@@ -45,6 +55,9 @@ func main() {
 	flag.StringVar(&cfg.message, "m", "", "comment body text (used with -comment)")
 	flag.BoolVar(&cfg.capture, "capture", false, "capture an interactive screenshot (macOS) and upload it")
 	flag.BoolVar(&cfg.urlOnly, "url", false, "print bare URLs instead of markdown image tags")
+	flag.BoolVar(&cfg.web, "web", false, "upload via the browser as a real GitHub attachment (renders in private repos)")
+	flag.StringVar(&cfg.target, "target", "", "issue/PR whose comment box to use in -web mode, e.g. owner/repo#123 (defaults to -comment)")
+	flag.BoolVar(&cfg.headed, "headed", false, "show the browser window in -web mode (debugging)")
 	flag.Usage = usage
 	flag.Parse()
 
@@ -61,33 +74,56 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	if cfg.assetsRepo == "" {
-		fatal("no assets repo configured: pass -repo owner/name or set GH_ATTACH_REPO")
-	}
-	if !strings.Contains(cfg.assetsRepo, "/") {
-		fatal("invalid -repo %q: expected owner/name", cfg.assetsRepo)
-	}
-
-	token, err := githubToken()
-	if err != nil {
-		fatal("%v", err)
-	}
-	client := &ghClient{token: token, http: &http.Client{Timeout: 60 * time.Second}}
 
 	var lines []string
-	for _, file := range files {
-		url, err := upload(client, cfg, file)
-		if err != nil {
-			fatal("upload of %s failed: %v", file, err)
+	if cfg.web {
+		target := cfg.target
+		if target == "" {
+			target = cfg.comment
 		}
-		if cfg.urlOnly {
-			lines = append(lines, url)
-		} else {
-			lines = append(lines, fmt.Sprintf("![%s](%s)", filepath.Base(file), url))
+		if target == "" {
+			fatal("-web needs a page with a comment box: pass -target owner/repo#123 (or -comment)")
+		}
+		snippets, err := webUpload(cfg, files, target)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for _, md := range snippets {
+			if cfg.urlOnly {
+				lines = append(lines, attachmentURL(md))
+			} else {
+				lines = append(lines, md)
+			}
+		}
+	} else {
+		if cfg.assetsRepo == "" {
+			fatal("no assets repo configured: pass -repo owner/name, set GH_ATTACH_REPO, or use -web for private repos")
+		}
+		if !strings.Contains(cfg.assetsRepo, "/") {
+			fatal("invalid -repo %q: expected owner/name", cfg.assetsRepo)
+		}
+		client, err := newClient()
+		if err != nil {
+			fatal("%v", err)
+		}
+		for _, file := range files {
+			url, err := upload(client, cfg, file)
+			if err != nil {
+				fatal("upload of %s failed: %v", file, err)
+			}
+			if cfg.urlOnly {
+				lines = append(lines, url)
+			} else {
+				lines = append(lines, fmt.Sprintf("![%s](%s)", filepath.Base(file), url))
+			}
 		}
 	}
 
 	if cfg.comment != "" {
+		client, err := newClient()
+		if err != nil {
+			fatal("%v", err)
+		}
 		body := strings.TrimSpace(cfg.message + "\n\n" + strings.Join(lines, "\n"))
 		commentURL, err := postComment(client, cfg.comment, body)
 		if err != nil {
@@ -99,6 +135,24 @@ func main() {
 	fmt.Println(strings.Join(lines, "\n"))
 }
 
+func newClient() (*ghClient, error) {
+	token, err := githubToken()
+	if err != nil {
+		return nil, err
+	}
+	return &ghClient{token: token, http: &http.Client{Timeout: 60 * time.Second}}, nil
+}
+
+var mdURL = regexp.MustCompile(`\((https://[^)\s]+)\)`)
+
+// attachmentURL extracts the URL from a markdown image snippet.
+func attachmentURL(md string) string {
+	if m := mdURL.FindStringSubmatch(md); m != nil {
+		return m[1]
+	}
+	return md
+}
+
 func usage() {
 	fmt.Fprintf(os.Stderr, `gh-attach — attach images to GitHub comments from the CLI
 
@@ -107,13 +161,18 @@ Usage:
   gh-attach -capture [flags]
 
 Examples:
-  gh-attach shot.png                          # upload, print markdown to paste
+  gh-attach shot.png                          # upload to assets repo, print markdown
   gh-attach -url shot.png                     # print the bare URL
   gh-attach -capture                          # screenshot (macOS), upload, print markdown
   gh-attach -comment owner/repo#123 -m "before/after" shot.png
   gh-attach shot.png | gh pr comment 123 --body-file -
 
-Setup:
+Private repos (real GitHub attachments, via your browser session):
+  gh-attach login                             # one-time: sign in, session is saved
+  gh-attach -web -target owner/repo#123 shot.png
+  gh-attach -web -capture -comment owner/repo#123 -m "before/after"
+
+Setup (assets-repo mode):
   Create a repo to hold the images (public renders for everyone) and set:
     export GH_ATTACH_REPO=youruser/assets
   Auth comes from GH_TOKEN, GITHUB_TOKEN, or "gh auth token".

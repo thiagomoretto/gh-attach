@@ -137,3 +137,30 @@ func TestPostCommentInvalidTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetURL(t *testing.T) {
+	cases := map[string]string{
+		"alice/app#7":                   "https://github.com/alice/app/issues/7",
+		"https://github.com/a/b/pull/9": "https://github.com/a/b/pull/9",
+	}
+	for in, want := range cases {
+		got, err := targetURL(in)
+		if err != nil || got != want {
+			t.Errorf("targetURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := targetURL("nonsense"); err == nil {
+		t.Error("expected error for bad target")
+	}
+}
+
+func TestAttachmentMarkdownExtraction(t *testing.T) {
+	raw := "some text\n![shot](https://github.com/user-attachments/assets/abc-123)\n![old](https://user-images.githubusercontent.com/1/x.png)\n![not-attachment](https://example.com/x.png)"
+	got := attachmentMarkdown.FindAllString(raw, -1)
+	if len(got) != 2 {
+		t.Fatalf("found %d snippets, want 2: %v", len(got), got)
+	}
+	if url := attachmentURL(got[0]); url != "https://github.com/user-attachments/assets/abc-123" {
+		t.Errorf("attachmentURL = %q", url)
+	}
+}
