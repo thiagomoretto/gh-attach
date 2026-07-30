@@ -1,5 +1,8 @@
 # gh-attach
 
+[![CI](https://github.com/thiagomoretto/gh-attach/actions/workflows/ci.yml/badge.svg)](https://github.com/thiagomoretto/gh-attach/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Attach images to GitHub comments from the CLI.
 
 GitHub's API has no endpoint for the drag-and-drop attachments the web UI creates (`user-attachments` URLs require a browser session). `gh-attach` gives you two scriptable equivalents:
@@ -11,9 +14,13 @@ Either way it prints markdown to paste — or posts the comment for you. Single 
 
 ## Install
 
+With Go:
+
 ```bash
 go install github.com/thiagomoretto/gh-attach@latest
 ```
+
+Or grab a prebuilt binary for macOS, Linux, or Windows from the [releases page](https://github.com/thiagomoretto/gh-attach/releases) and drop it on your `PATH`.
 
 Or build from source:
 
@@ -113,6 +120,14 @@ go test ./...
 go vet ./...
 ```
 
+CI runs tests on macOS and Linux for every push and PR. Tagging `v*` builds release binaries for macOS (arm64/amd64), Linux (amd64/arm64), and Windows (amd64) and attaches them to a GitHub release.
+
+## Releasing
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ## License
 
-MIT
+[MIT](LICENSE) — contributions welcome.
