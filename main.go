@@ -1,11 +1,13 @@
-// gh-attach uploads images to a GitHub "assets" repository and prints a
-// markdown snippet you can paste into any GitHub comment. It can also post
-// the comment directly on an issue or pull request.
+// gh-attach creates real GitHub attachments from the CLI and prints the
+// markdown snippet to paste into any GitHub comment. It can also post the
+// comment directly on an issue or pull request.
 //
 // GitHub's API has no endpoint for the drag-and-drop attachments the web UI
 // creates (user-images/user-attachments URLs require a browser session), so
-// the reliable scriptable path is committing the image to a repo and linking
-// its raw URL. That is exactly what this tool automates.
+// the default mode drives a real browser session against the comment box of
+// the target issue/PR (see web.go). An opt-in -public mode instead commits
+// the image to a public assets repo and links its raw URL — fully API-based,
+// no browser needed, but the images are public.
 package main
 
 import (
@@ -27,16 +29,16 @@ import (
 var apiRoot = "https://api.github.com" // var so tests can point it at a stub server
 
 type config struct {
-	assetsRepo string // owner/name of the repo that stores the images
+	assetsRepo string // owner/name of the repo that stores the images (-public mode)
 	branch     string
 	dir        string
 	comment    string // owner/repo#123 — post a comment there
 	message    string // comment body text (images appended below)
 	capture    bool   // take an interactive screenshot (macOS) and upload it
 	urlOnly    bool   // print bare URLs instead of markdown
-	web        bool   // upload through the browser (user-attachments, works for private repos)
-	target     string // page whose comment box to use in web mode (owner/repo#123 or URL)
-	headed     bool   // show the browser window in web mode (debugging)
+	public     bool   // opt-in: commit to a public assets repo instead of a browser upload
+	target     string // page whose comment box to use (owner/repo#123 or URL)
+	headed     bool   // show the browser window (debugging)
 	cdp        string // attach to a running Chrome over CDP instead of launching one
 }
 
@@ -49,17 +51,17 @@ func main() {
 	}
 
 	cfg := config{}
-	flag.StringVar(&cfg.assetsRepo, "repo", os.Getenv("GH_ATTACH_REPO"), "assets repo as owner/name (env GH_ATTACH_REPO)")
-	flag.StringVar(&cfg.branch, "branch", envOr("GH_ATTACH_BRANCH", "main"), "branch of the assets repo (env GH_ATTACH_BRANCH)")
-	flag.StringVar(&cfg.dir, "dir", envOr("GH_ATTACH_DIR", "assets"), "directory prefix inside the assets repo (env GH_ATTACH_DIR)")
 	flag.StringVar(&cfg.comment, "comment", "", "post a comment with the images to an issue/PR, e.g. owner/repo#123")
 	flag.StringVar(&cfg.message, "m", "", "comment body text (used with -comment)")
 	flag.BoolVar(&cfg.capture, "capture", false, "capture an interactive screenshot (macOS) and upload it")
 	flag.BoolVar(&cfg.urlOnly, "url", false, "print bare URLs instead of markdown image tags")
-	flag.BoolVar(&cfg.web, "web", false, "upload via the browser as a real GitHub attachment (renders in private repos)")
-	flag.StringVar(&cfg.target, "target", "", "issue/PR whose comment box to use in -web mode, e.g. owner/repo#123 (defaults to -comment)")
-	flag.BoolVar(&cfg.headed, "headed", false, "show the browser window in -web mode (debugging)")
+	flag.StringVar(&cfg.target, "target", "", "issue/PR whose comment box to use, e.g. owner/repo#123 (defaults to -comment)")
+	flag.BoolVar(&cfg.headed, "headed", false, "show the browser window (debugging)")
 	flag.StringVar(&cfg.cdp, "cdp", os.Getenv("GH_ATTACH_CDP"), "attach to a running Chrome, e.g. http://localhost:9222 (env GH_ATTACH_CDP)")
+	flag.BoolVar(&cfg.public, "public", false, "commit to a public assets repo instead of uploading via the browser (needs -repo)")
+	flag.StringVar(&cfg.assetsRepo, "repo", os.Getenv("GH_ATTACH_REPO"), "assets repo as owner/name for -public mode (env GH_ATTACH_REPO)")
+	flag.StringVar(&cfg.branch, "branch", envOr("GH_ATTACH_BRANCH", "main"), "branch of the assets repo (env GH_ATTACH_BRANCH)")
+	flag.StringVar(&cfg.dir, "dir", envOr("GH_ATTACH_DIR", "assets"), "directory prefix inside the assets repo (env GH_ATTACH_DIR)")
 	flag.Usage = usage
 	flag.Parse()
 
@@ -78,28 +80,9 @@ func main() {
 	}
 
 	var lines []string
-	if cfg.web {
-		target := cfg.target
-		if target == "" {
-			target = cfg.comment
-		}
-		if target == "" {
-			fatal("-web needs a page with a comment box: pass -target owner/repo#123 (or -comment)")
-		}
-		snippets, err := webUpload(cfg, files, target)
-		if err != nil {
-			fatal("%v", err)
-		}
-		for _, md := range snippets {
-			if cfg.urlOnly {
-				lines = append(lines, attachmentURL(md))
-			} else {
-				lines = append(lines, md)
-			}
-		}
-	} else {
+	if cfg.public {
 		if cfg.assetsRepo == "" {
-			fatal("no assets repo configured: pass -repo owner/name, set GH_ATTACH_REPO, or use -web for private repos")
+			fatal("-public needs an assets repo: pass -repo owner/name or set GH_ATTACH_REPO")
 		}
 		if !strings.Contains(cfg.assetsRepo, "/") {
 			fatal("invalid -repo %q: expected owner/name", cfg.assetsRepo)
@@ -117,6 +100,25 @@ func main() {
 				lines = append(lines, url)
 			} else {
 				lines = append(lines, fmt.Sprintf("![%s](%s)", filepath.Base(file), url))
+			}
+		}
+	} else {
+		target := cfg.target
+		if target == "" {
+			target = cfg.comment
+		}
+		if target == "" {
+			fatal("need a page with a comment box: pass -target owner/repo#123 (or -comment). For the public assets-repo mode use -public instead.")
+		}
+		snippets, err := webUpload(cfg, files, target)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for _, md := range snippets {
+			if cfg.urlOnly {
+				lines = append(lines, attachmentURL(md))
+			} else {
+				lines = append(lines, md)
 			}
 		}
 	}
@@ -163,25 +165,23 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `gh-attach — attach images to GitHub comments from the CLI
 
 Usage:
-  gh-attach [flags] <image>...
-  gh-attach -capture [flags]
+  gh-attach login                             # one-time: sign in, session is saved
+  gh-attach -target owner/repo#123 [flags] <image>...
+  gh-attach -capture -comment owner/repo#123 [flags]
 
 Examples:
-  gh-attach shot.png                          # upload to assets repo, print markdown
-  gh-attach -url shot.png                     # print the bare URL
-  gh-attach -capture                          # screenshot (macOS), upload, print markdown
-  gh-attach -comment owner/repo#123 -m "before/after" shot.png
-  gh-attach shot.png | gh pr comment 123 --body-file -
+  gh-attach -target owner/repo#123 shot.png   # real GitHub attachment, print snippet
+  gh-attach -target owner/repo#123 -url shot.png
+  gh-attach -capture -comment owner/repo#123 -m "before/after"
+  gh-attach -target owner/repo#123 shot.png | gh pr comment 123 --body-file -
 
-Private repos (real GitHub attachments, via your browser session):
-  gh-attach login                             # one-time: sign in, session is saved
-  gh-attach -web -target owner/repo#123 shot.png
-  gh-attach -web -capture -comment owner/repo#123 -m "before/after"
+Public assets-repo mode (opt-in; no browser, but images live in a PUBLIC repo):
+  export GH_ATTACH_REPO=youruser/assets       # a public repo you created
+  gh-attach -public shot.png                  # commit + print raw-URL markdown
+  gh-attach -public -comment owner/repo#123 -m "before/after" shot.png
 
-Setup (assets-repo mode):
-  Create a repo to hold the images (public renders for everyone) and set:
-    export GH_ATTACH_REPO=youruser/assets
-  Auth comes from GH_TOKEN, GITHUB_TOKEN, or "gh auth token".
+Auth: browser mode uses the saved login; API calls (-public, -comment) use
+GH_TOKEN, GITHUB_TOKEN, or "gh auth token".
 
 Flags:
 `)
