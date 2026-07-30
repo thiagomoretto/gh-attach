@@ -17,6 +17,8 @@ With Go:
 go install github.com/thiagomoretto/gh-attach@latest
 ```
 
+(Installs to `$(go env GOPATH)/bin`, usually `~/go/bin` — make sure that's on your `PATH`.)
+
 Or grab a prebuilt binary for macOS, Linux, or Windows from the [releases page](https://github.com/thiagomoretto/gh-attach/releases) and drop it on your `PATH`.
 
 Or build from source:
